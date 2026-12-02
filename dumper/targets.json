@@ -90,12 +90,6 @@
     "source": "/data/mnemosyne/mnemosyne.db"
   },
   {
-    "name": "odin/hermes",
-    "type": "sqlite",
-    "node": "gaia",
-    "source": "/data/hermes/kanban.db"
-  },
-  {
     "name": "vaultwarden",
     "type": "sqlite",
     "node": "muspelheim",
