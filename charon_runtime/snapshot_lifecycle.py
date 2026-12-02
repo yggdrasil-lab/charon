@@ -21,6 +21,7 @@ import time
 from typing import Protocol
 
 from charon_runtime.heartbeat import touch_heartbeat
+from charon_runtime.mariadb_runner import MariadbRunner, SubprocessMariadbRunner
 from charon_runtime.notify import DEFAULT_IRIS_URL, HttpIrisNotifier, IrisAlert, IrisNotifier
 
 DEFAULT_TARGETS_PATH = Path("/etc/charon-dumper/targets.json")
@@ -53,6 +54,7 @@ class ArtifactSpec:
 
 ARTIFACT_SPECS: dict[str, ArtifactSpec] = {
     "postgres": ArtifactSpec(kind="postgres", infix="_db_", suffix=".dump"),
+    "mariadb": ArtifactSpec(kind="mariadb", infix="_db_", suffix=".sql.gz"),
     "sqlite": ArtifactSpec(kind="sqlite", infix="_db_", suffix=".sqlite"),
     "archive": ArtifactSpec(kind="archive", infix="_config_", suffix=".tar.gz"),
 }
@@ -249,14 +251,17 @@ def _parse_target(entry: dict[str, object]) -> SnapshotTarget:
     raw_source = entry.get("source")
     raw_source_dir = entry.get("source_dir")
     raw_paths = entry.get("paths") or ()
+    default_port = 3306 if kind == "mariadb" else 5432
+    default_user = "root" if kind == "mariadb" else "postgres"
+    default_database = "" if kind == "mariadb" else "postgres"
     return SnapshotTarget(
         name=name,
         kind=kind,
         node=node,
         host=str(entry.get("host") or "localhost"),
-        port=int(entry.get("port") or 5432),
-        user=str(entry.get("user") or "postgres"),
-        database=str(entry.get("database") or "postgres"),
+        port=int(entry.get("port") or default_port),
+        user=str(entry.get("user") or default_user),
+        database=str(entry.get("database") or default_database),
         password_file=Path(str(raw_pw_file)) if raw_pw_file else None,
         password_env=str(entry.get("password_env") or ""),
         source=Path(str(raw_source)) if raw_source else None,
@@ -284,19 +289,25 @@ def load_snapshot_targets(
     return tuple(targets)
 
 
-def resolve_postgres_password(target: SnapshotTarget, env: Mapping[str, str]) -> str:
-    """Resolve PostgreSQL password from password_file or env without eval or defaults."""
+def resolve_db_password(target: SnapshotTarget, env: Mapping[str, str]) -> str:
+    """Resolve database password from password_file or env without eval or defaults."""
     password = ""
     if target.password_file is not None and target.password_file.is_file():
         password = target.password_file.read_text(encoding="utf-8").strip()
     if not password and target.password_env:
         password = env.get(target.password_env, "").strip()
     if not password:
+        db_label = "MariaDB" if target.kind == "mariadb" else "PostgreSQL"
         raise ValueError(
-            f"Missing PostgreSQL password for target '{target.name}' "
+            f"Missing {db_label} password for target '{target.name}' "
             f"(password_file={target.password_file}, password_env={target.password_env!r})."
         )
     return password
+
+
+def resolve_postgres_password(target: SnapshotTarget, env: Mapping[str, str]) -> str:
+    """Resolve PostgreSQL password (backwards-compatible wrapper around resolve_db_password)."""
+    return resolve_db_password(target, env)
 
 
 def _default_confirm(prompt: str) -> bool:
@@ -390,11 +401,13 @@ class SnapshotLifecycle:
         env: Mapping[str, str] | None = None,
         clock: Callable[[], float] | None = None,
         confirm_fn: Callable[[str], bool] | None = None,
+        mariadb: MariadbRunner | None = None,
     ) -> None:
         self._config = config
         self._notifier = notifier
         self._env = os.environ if env is None else env
         self._postgres = postgres or SubprocessPostgresRunner(self._env)
+        self._mariadb = mariadb or SubprocessMariadbRunner(self._env)
         self._clock = clock or time.time
         self._confirm_fn = confirm_fn or _default_confirm
 
@@ -460,6 +473,8 @@ class SnapshotLifecycle:
 
         if target.kind == "postgres":
             self._restore_postgres(target, snapshot_path)
+        elif target.kind == "mariadb":
+            self._restore_mariadb(target, snapshot_path)
         elif target.kind == "sqlite":
             self._restore_sqlite(target, snapshot_path)
         elif target.kind == "archive":
@@ -505,6 +520,8 @@ class SnapshotLifecycle:
         try:
             if target.kind == "postgres":
                 self._backup_postgres(target, out_path)
+            elif target.kind == "mariadb":
+                self._backup_mariadb(target, out_path)
             elif target.kind == "sqlite":
                 self._backup_sqlite(target, out_path)
             elif target.kind == "archive":
@@ -537,6 +554,12 @@ class SnapshotLifecycle:
         if not self._postgres.is_ready(target, password):
             raise RuntimeError(f"Unreachable on {target.host}:{target.port}")
         self._postgres.dump(target, password, out_path)
+
+    def _backup_mariadb(self, target: SnapshotTarget, out_path: Path) -> None:
+        password = resolve_db_password(target, self._env)
+        if not self._mariadb.is_ready(target, password):
+            raise RuntimeError(f"Unreachable on {target.host}:{target.port}")
+        self._mariadb.dump(target, password, out_path)
 
     def _backup_sqlite(self, target: SnapshotTarget, out_path: Path) -> None:
         if target.source is None or not target.source.is_file():
@@ -608,6 +631,9 @@ class SnapshotLifecycle:
             if target.kind == "postgres":
                 count = self._postgres.list_toc_entries(latest.path)
                 msg = f"{latest.name} ({_format_size(latest.size_bytes)}, {count} TOC entries)"
+            elif target.kind == "mariadb":
+                count = self._mariadb.verify_dump(latest.path)
+                msg = f"{latest.name} ({_format_size(latest.size_bytes)}, {count} tables, dump OK)"
             elif target.kind == "sqlite":
                 count = self._verify_sqlite(latest.path)
                 msg = f"{latest.name} ({_format_size(latest.size_bytes)}, {count} tables, integrity OK)"
@@ -681,6 +707,12 @@ class SnapshotLifecycle:
         if not self._postgres.is_ready(target, password):
             raise RuntimeError(f"Target '{target.name}' is unreachable on {target.host}:{target.port}.")
         self._postgres.restore(target, password, snapshot_path)
+
+    def _restore_mariadb(self, target: SnapshotTarget, snapshot_path: Path) -> None:
+        password = resolve_db_password(target, self._env)
+        if not self._mariadb.is_ready(target, password):
+            raise RuntimeError(f"Target '{target.name}' is unreachable on {target.host}:{target.port}.")
+        self._mariadb.restore(target, password, snapshot_path)
 
     def _restore_sqlite(self, target: SnapshotTarget, snapshot_path: Path) -> None:
         if target.source is None:

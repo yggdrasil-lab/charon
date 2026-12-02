@@ -107,5 +107,15 @@
     "node": "muspelheim",
     "source_dir": "/data/comics/komga",
     "paths": ["application.yml"]
+  },
+  {
+    "name": "romm",
+    "type": "mariadb",
+    "node": "muspelheim",
+    "host": "romm-db",
+    "port": 3306,
+    "user": "romm",
+    "password_file": "/run/secrets/charon_romm_db_password",
+    "database": "romm"
   }
 ]

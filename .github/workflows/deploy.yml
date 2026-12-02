@@ -25,6 +25,7 @@ jobs:
           PLUTUS_DB_PASSWORD: ${{ secrets.PLUTUS_DB_PASSWORD }}
           ODYSSEUS_DB_PASSWORD: ${{ secrets.ODYSSEUS_DB_PASSWORD }}
           CHRONOS_DB_PASSWORD: ${{ secrets.CHRONOS_DB_PASSWORD }}
+          ROMM_DB_PASSWORD: ${{ secrets.ROMM_DB_PASSWORD }}
           GIT_REPO_URL: ${{ vars.GIT_REPO_URL }}
           ODIN_GIT_REPO_URL: ${{ vars.ODIN_GIT_REPO_URL }}
           GIT_USER_EMAIL: ${{ vars.GIT_USER_EMAIL }}
@@ -38,6 +39,7 @@ jobs:
           [ -z "$PLUTUS_DB_PASSWORD" ] && MISSING="$MISSING PLUTUS_DB_PASSWORD"
           [ -z "$ODYSSEUS_DB_PASSWORD" ] && MISSING="$MISSING ODYSSEUS_DB_PASSWORD"
           [ -z "$CHRONOS_DB_PASSWORD" ] && MISSING="$MISSING CHRONOS_DB_PASSWORD"
+          [ -z "$ROMM_DB_PASSWORD" ] && MISSING="$MISSING ROMM_DB_PASSWORD"
           [ -z "$GIT_REPO_URL" ] && MISSING="$MISSING GIT_REPO_URL"
           [ -z "$ODIN_GIT_REPO_URL" ] && MISSING="$MISSING ODIN_GIT_REPO_URL"
           [ -z "$GIT_USER_EMAIL" ] && MISSING="$MISSING GIT_USER_EMAIL"
@@ -59,12 +61,14 @@ jobs:
           SSH_KEY: ${{ secrets.VAULT_BACKUP_SSH_KEY }}
           RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
           AUTHENTIK_POSTGRES_PASSWORD: ${{ secrets.AUTHENTIK_POSTGRES_PASSWORD }}
+          ROMM_DB_PASSWORD: ${{ secrets.ROMM_DB_PASSWORD }}
         run: |
           curl -fsSL https://raw.githubusercontent.com/yggdrasil-lab/yggdrasil-os/main/deploy/ensure_secret.sh -o /tmp/ensure_secret.sh
           chmod +x /tmp/ensure_secret.sh
           echo "CHARON_SSH_KEY_NAME=$(echo "$SSH_KEY" | /tmp/ensure_secret.sh charon_ssh_key)" >> $GITHUB_ENV
           echo "CHARON_RCLONE_CONFIG_NAME=$(echo "$RCLONE_CONFIG" | /tmp/ensure_secret.sh charon_rclone_config)" >> $GITHUB_ENV
           echo "CHARON_AUTHENTIK_POSTGRES_PASSWORD_NAME=$(echo "$AUTHENTIK_POSTGRES_PASSWORD" | /tmp/ensure_secret.sh charon_authentik_postgres_password)" >> $GITHUB_ENV
+          echo "CHARON_ROMM_DB_PASSWORD_NAME=$(echo "$ROMM_DB_PASSWORD" | /tmp/ensure_secret.sh charon_romm_db_password)" >> $GITHUB_ENV
 
       - name: Deploy Stack
         env:
@@ -89,6 +93,7 @@ jobs:
           REGISTRY_PREFIX: ${{ vars.REGISTRY_PREFIX }}
           # Secret Names
           CHARON_AUTHENTIK_POSTGRES_PASSWORD_NAME: ${{ env.CHARON_AUTHENTIK_POSTGRES_PASSWORD_NAME }}
+          CHARON_ROMM_DB_PASSWORD_NAME: ${{ env.CHARON_ROMM_DB_PASSWORD_NAME }}
         run: |
           curl -fsSL https://raw.githubusercontent.com/yggdrasil-lab/yggdrasil-os/main/deploy/deploy.sh -o /tmp/deploy.sh
           chmod +x /tmp/deploy.sh

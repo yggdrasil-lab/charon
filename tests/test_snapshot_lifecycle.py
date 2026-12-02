@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import gzip
 import io
 import json
 import os
@@ -19,6 +20,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if (_REPO_ROOT / "charon_runtime").is_dir() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from charon_runtime.mariadb_runner import SubprocessMariadbRunner
 from charon_runtime.notify import IrisAlert
 from charon_runtime.snapshot_lifecycle import (
     RestoreCancelledError,
@@ -28,6 +30,7 @@ from charon_runtime.snapshot_lifecycle import (
     SubprocessPostgresRunner,
     load_snapshot_targets,
     main as snapshot_main,
+    resolve_db_password,
     resolve_postgres_password,
 )
 
@@ -79,6 +82,47 @@ class _FakePostgresRunner:
         if self.fail_toc:
             raise RuntimeError("invalid dump TOC")
         return self.toc_entries
+
+
+class _FakeMariadbRunner:
+    def __init__(
+        self,
+        *,
+        ready: bool = True,
+        fail_dump: bool = False,
+        fail_restore: bool = False,
+        table_count: int = 12,
+        fail_verify: bool = False,
+    ) -> None:
+        self.ready = ready
+        self.fail_dump = fail_dump
+        self.fail_restore = fail_restore
+        self.table_count = table_count
+        self.fail_verify = fail_verify
+        self.calls: list[tuple[str, str, str]] = []
+
+    def is_ready(self, target: SnapshotTarget, password: str) -> bool:
+        self.calls.append(("is_ready", target.name, password))
+        return self.ready
+
+    def dump(self, target: SnapshotTarget, password: str, output_path: Path) -> None:
+        self.calls.append(("dump", target.name, password))
+        output_path.write_bytes(b"PARTIAL-MARIADB")
+        if self.fail_dump:
+            raise RuntimeError("mariadb-dump simulated failure")
+        with gzip.open(output_path, "wt", encoding="utf-8") as gz:
+            gz.write("CREATE TABLE games (id INT);\n-- Dump completed\n")
+
+    def restore(self, target: SnapshotTarget, password: str, snapshot_path: Path) -> None:
+        self.calls.append(("restore", target.name, f"{password}:{snapshot_path.name}"))
+        if self.fail_restore:
+            raise RuntimeError("mariadb restore simulated failure")
+
+    def verify_dump(self, snapshot_path: Path) -> int:
+        self.calls.append(("verify_dump", snapshot_path.name, ""))
+        if self.fail_verify:
+            raise RuntimeError("invalid mariadb dump")
+        return self.table_count
 
 
 def _write_targets(path: Path, entries: list[dict[str, object]]) -> Path:
@@ -136,8 +180,68 @@ class SnapshotTargetAndPasswordTests(unittest.TestCase):
         prod_targets = next((path for path in candidates if path.is_file()), candidates[0])
         gaia_targets = load_snapshot_targets(prod_targets, node="gaia")
         musp_targets = load_snapshot_targets(prod_targets, node="muspelheim")
+        all_targets = load_snapshot_targets(prod_targets, node=None)
         self.assertGreater(len(gaia_targets), 0)
         self.assertGreater(len(musp_targets), 0)
+
+        gaia_names = {t.name for t in gaia_targets}
+        musp_by_name = {t.name: t for t in musp_targets}
+        all_names = {t.name for t in all_targets}
+        self.assertIn("plutus", gaia_names)
+        self.assertIn("romm", musp_by_name)
+        self.assertEqual(musp_by_name["romm"].kind, "mariadb")
+        self.assertEqual(musp_by_name["romm"].host, "romm-db")
+        self.assertEqual(musp_by_name["romm"].port, 3306)
+        self.assertEqual(musp_by_name["romm"].user, "romm")
+        self.assertEqual(musp_by_name["romm"].database, "romm")
+        self.assertEqual(
+            musp_by_name["romm"].password_file,
+            Path("/run/secrets/charon_romm_db_password"),
+        )
+        self.assertNotIn("immich", all_names)
+
+    def test_mariadb_target_parsing_defaults_and_explicit_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            targets_file = _write_targets(
+                Path(tmp) / "targets.json",
+                [
+                    {"name": "default_maria", "type": "mariadb", "node": "muspelheim"},
+                    {
+                        "name": "romm",
+                        "type": "mariadb",
+                        "node": "muspelheim",
+                        "host": "romm-db",
+                        "port": 3307,
+                        "user": "romm",
+                        "database": "romm",
+                        "password_file": "/run/secrets/charon_romm_db_password",
+                    },
+                ],
+            )
+            loaded = load_snapshot_targets(targets_file, node="muspelheim")
+            self.assertEqual(loaded[0].port, 3306)
+            self.assertEqual(loaded[0].user, "root")
+            self.assertEqual(loaded[0].database, "")
+            self.assertEqual(loaded[1].host, "romm-db")
+            self.assertEqual(loaded[1].port, 3307)
+            self.assertEqual(loaded[1].user, "romm")
+            self.assertEqual(loaded[1].database, "romm")
+
+    def test_resolve_db_password_for_mariadb_file_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pw_file = Path(tmp) / "charon_romm_db_password"
+            pw_file.write_text("  romm-secret \n", encoding="utf-8")
+            target = SnapshotTarget(name="romm", kind="mariadb", password_file=pw_file)
+            self.assertEqual(resolve_db_password(target, {}), "romm-secret")
+
+            missing = SnapshotTarget(
+                name="romm",
+                kind="mariadb",
+                password_file=Path(tmp) / "missing",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                resolve_db_password(missing, {})
+            self.assertIn("MariaDB", str(ctx.exception))
 
     def test_resolve_postgres_password_uses_file_then_env_and_rejects_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -554,6 +658,267 @@ class SnapshotLifecyclePostgresAndCliTests(unittest.TestCase):
                 with redirect_stderr(err):
                     self.assertEqual(snapshot_main(["list"]), 1)
                 self.assertIn("not found", err.getvalue())
+
+
+class _FakePopenProc:
+    def __init__(
+        self,
+        *,
+        returncode: int = 0,
+        stdout_bytes: bytes = b"",
+        stderr_bytes: bytes = b"",
+        broken_pipe_on_write: bool = False,
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = io.BytesIO(stdout_bytes)
+        self.stderr = io.BytesIO(stderr_bytes)
+        self.written = bytearray()
+        self.killed = False
+        self._broken_pipe = broken_pipe_on_write
+        self.stdin = self._make_stdin()
+
+    def _make_stdin(self) -> io.BufferedIOBase:
+        proc = self
+
+        class _Stdin(io.BufferedIOBase):
+            def write(self, b: bytes | bytearray | memoryview) -> int:
+                if proc._broken_pipe:
+                    raise BrokenPipeError("broken pipe")
+                proc.written.extend(b)
+                return len(b)
+
+        return _Stdin()
+
+    def wait(self) -> int:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+class SnapshotLifecycleMariadbTests(unittest.TestCase):
+    """Lifecycle and subprocess runner tests for MariaDB targets."""
+
+    def _build_romm_lifecycle(
+        self,
+        root: Path,
+        mariadb: _FakeMariadbRunner,
+        *,
+        now: float = 1700000000.0,
+        keep_days: int = 30,
+        confirm_fn: object = None,
+    ) -> tuple[SnapshotLifecycle, _RecordingNotifier, Path]:
+        pw_file = root / "charon_romm_db_password"
+        pw_file.write_text("romm-secret\n", encoding="utf-8")
+        targets_file = _write_targets(
+            root / "targets.json",
+            [
+                {
+                    "name": "romm",
+                    "type": "mariadb",
+                    "node": "muspelheim",
+                    "host": "romm-db",
+                    "port": 3306,
+                    "user": "romm",
+                    "password_file": str(pw_file),
+                    "database": "romm",
+                }
+            ],
+        )
+        backup_dir = root / "backups"
+        notifier = _RecordingNotifier()
+        cfg = SnapshotConfig(
+            targets_path=targets_file,
+            backup_dir=backup_dir,
+            node="muspelheim",
+            keep_days=keep_days,
+            heartbeat_path=root / "hb",
+        )
+        lifecycle = SnapshotLifecycle(
+            cfg,
+            notifier,
+            mariadb=mariadb,
+            clock=lambda: now,
+            confirm_fn=confirm_fn,  # type: ignore[arg-type]
+        )
+        return lifecycle, notifier, backup_dir
+
+    def test_mariadb_backup_list_verify_restore_and_alert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = _FakeMariadbRunner(table_count=18)
+            lifecycle, notifier, _ = self._build_romm_lifecycle(root, runner)
+
+            report = lifecycle.backup_all()
+            self.assertEqual(report.total, 1)
+            self.assertEqual(report.failed, 0)
+            snap = report.results[0].snapshot_path
+            assert snap is not None
+            self.assertTrue(snap.name.startswith("romm_db_"))
+            self.assertTrue(snap.name.endswith(".sql.gz"))
+            self.assertEqual(notifier.alerts[0].severity, "info")
+            self.assertIn("romm:", notifier.alerts[0].details)
+            self.assertEqual(notifier.alerts[0].node, "muspelheim")
+
+            listed = lifecycle.list_snapshots("romm")["romm"]
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0].name, snap.name)
+
+            verified = lifecycle.verify("romm")
+            self.assertTrue(verified[0].ok)
+            self.assertEqual(verified[0].detail_count, 18)
+            self.assertIn("18 tables, dump OK", verified[0].message)
+
+            runner.fail_verify = True
+            failed_verify = lifecycle.verify("romm")
+            self.assertFalse(failed_verify[0].ok)
+            self.assertIn("Verification failed", failed_verify[0].message)
+
+            restored = lifecycle.restore("romm", confirm=True)
+            self.assertEqual(restored, snap)
+            self.assertIn(("restore", "romm", f"romm-secret:{snap.name}"), runner.calls)
+
+    def test_mariadb_unreachable_dump_failure_and_restore_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            unready = _FakeMariadbRunner(ready=False)
+            lifecycle_unready, notifier, backup_dir = self._build_romm_lifecycle(root, unready)
+            rep = lifecycle_unready.backup_all()
+            self.assertEqual(rep.failed, 1)
+            self.assertIn("Unreachable", rep.results[0].message)
+            self.assertEqual(notifier.alerts[-1].severity, "warning")
+
+            failing = _FakeMariadbRunner(ready=True, fail_dump=True)
+            lifecycle_fail, _, _ = self._build_romm_lifecycle(root, failing)
+            rep_fail = lifecycle_fail.backup_all()
+            self.assertEqual(rep_fail.failed, 1)
+            self.assertEqual(list((backup_dir / "romm").glob("*.sql.gz")), [])
+
+            good = _FakeMariadbRunner(ready=True)
+            lifecycle_ok, _, _ = self._build_romm_lifecycle(root, good, confirm_fn=lambda _: False)
+            lifecycle_ok.backup_all()
+            with self.assertRaises(RestoreCancelledError):
+                lifecycle_ok.restore("romm", confirm=False)
+
+            good.fail_restore = True
+            with self.assertRaises(RuntimeError):
+                lifecycle_ok.restore("romm", confirm=True)
+
+    def test_mariadb_retention_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = 1_700_000_000.0
+            runner = _FakeMariadbRunner()
+            lifecycle, _, backup_dir = self._build_romm_lifecycle(root, runner, now=now, keep_days=30)
+            romm_dir = backup_dir / "romm"
+            romm_dir.mkdir(parents=True)
+            old_dump = romm_dir / "romm_db_20230101_000000.sql.gz"
+            fresh_dump = romm_dir / "romm_db_20231110_000000.sql.gz"
+            old_dump.write_bytes(b"old")
+            fresh_dump.write_bytes(b"fresh")
+            os.utime(old_dump, (now - 40 * 86400, now - 40 * 86400))
+            os.utime(fresh_dump, (now - 5 * 86400, now - 5 * 86400))
+
+            report = lifecycle.backup_all()
+            self.assertEqual(report.failed, 0)
+            self.assertEqual(report.results[0].pruned_count, 1)
+            self.assertFalse(old_dump.exists())
+            self.assertTrue(fresh_dump.exists())
+
+    def test_subprocess_mariadb_runner_ready_and_dump(self) -> None:
+        target = SnapshotTarget(
+            name="romm", kind="mariadb", host="romm-db", port=3306, user="romm", database="romm"
+        )
+        runner = SubprocessMariadbRunner(base_env={"PATH": "/usr/bin"})
+        seen_run: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen_run.append((list(cmd), dict(kwargs["env"])))  # type: ignore[arg-type]
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("charon_runtime.mariadb_runner.subprocess.run", side_effect=fake_run):
+            self.assertTrue(runner.is_ready(target, "s3cr3t"))
+        self.assertEqual(seen_run[0][0][0], "mariadb-admin")
+        self.assertIn("--skip-ssl", seen_run[0][0])
+        self.assertEqual(seen_run[0][1]["MYSQL_PWD"], "s3cr3t")
+        self.assertNotIn("s3cr3t", seen_run[0][0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_gz = Path(tmp) / "romm.sql.gz"
+            seen_popen: list[tuple[list[str], dict[str, str]]] = []
+
+            def fake_popen(cmd: list[str], **kwargs: object) -> _FakePopenProc:
+                seen_popen.append((list(cmd), dict(kwargs["env"])))  # type: ignore[arg-type]
+                return _FakePopenProc(
+                    returncode=0,
+                    stdout_bytes=b"CREATE TABLE games (id INT);\n-- Dump completed\n",
+                )
+
+            with patch("charon_runtime.mariadb_runner.subprocess.Popen", side_effect=fake_popen):
+                runner.dump(target, "s3cr3t", out_gz)
+            dump_cmd, dump_env = seen_popen[0]
+            self.assertEqual(dump_cmd[0], "mariadb-dump")
+            self.assertIn("--skip-ssl", dump_cmd)
+            self.assertIn("--no-tablespaces", dump_cmd)
+            self.assertIn("--single-transaction", dump_cmd)
+            self.assertEqual(dump_env["MYSQL_PWD"], "s3cr3t")
+            self.assertNotIn("s3cr3t", dump_cmd)
+            self.assertEqual(runner.verify_dump(out_gz), 1)
+
+    def test_subprocess_mariadb_runner_dump_failures(self) -> None:
+        target = SnapshotTarget(
+            name="romm", kind="mariadb", host="romm-db", port=3306, user="romm", database="romm"
+        )
+        runner = SubprocessMariadbRunner(base_env={"PATH": "/usr/bin"})
+        with tempfile.TemporaryDirectory() as tmp:
+            out_gz = Path(tmp) / "romm.sql.gz"
+            fail_proc = _FakePopenProc(returncode=2, stderr_bytes=b"access denied")
+            with patch("charon_runtime.mariadb_runner.subprocess.Popen", return_value=fail_proc):
+                with self.assertRaises(RuntimeError) as ctx:
+                    runner.dump(target, "s3cr3t", out_gz)
+            self.assertIn("access denied", str(ctx.exception))
+
+            empty_proc = _FakePopenProc(returncode=0, stdout_bytes=b"")
+            with patch("charon_runtime.mariadb_runner.subprocess.Popen", return_value=empty_proc):
+                with self.assertRaises(RuntimeError) as ctx:
+                    runner.dump(target, "s3cr3t", out_gz)
+            self.assertIn("empty output", str(ctx.exception))
+
+    def test_subprocess_mariadb_runner_restore_and_verify_dump(self) -> None:
+        target = SnapshotTarget(
+            name="romm", kind="mariadb", host="romm-db", port=3306, user="romm", database="romm"
+        )
+        runner = SubprocessMariadbRunner(base_env={"PATH": "/usr/bin"})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_gz = root / "valid.sql.gz"
+            with gzip.open(valid_gz, "wt", encoding="utf-8") as gz:
+                gz.write("CREATE TABLE a (id INT);\nCREATE TABLE b (id INT);\n-- Dump completed\n")
+            self.assertEqual(runner.verify_dump(valid_gz), 2)
+
+            no_footer = root / "no_footer.sql.gz"
+            with gzip.open(no_footer, "wt", encoding="utf-8") as gz:
+                gz.write("CREATE TABLE a (id INT);\n")
+            with self.assertRaises(RuntimeError):
+                runner.verify_dump(no_footer)
+
+            corrupt = root / "corrupt.sql.gz"
+            corrupt.write_bytes(b"not-a-gzip-stream")
+            with self.assertRaises(RuntimeError):
+                runner.verify_dump(corrupt)
+
+            ok_restore = _FakePopenProc(returncode=0)
+            with patch("charon_runtime.mariadb_runner.subprocess.Popen", return_value=ok_restore):
+                runner.restore(target, "s3cr3t", valid_gz)
+            self.assertIn("CREATE TABLE a", ok_restore.written.decode("utf-8"))
+
+            broken_restore = _FakePopenProc(
+                returncode=1, stderr_bytes=b"syntax error", broken_pipe_on_write=True
+            )
+            with patch("charon_runtime.mariadb_runner.subprocess.Popen", return_value=broken_restore):
+                with self.assertRaises(RuntimeError) as ctx:
+                    runner.restore(target, "s3cr3t", valid_gz)
+            self.assertIn("syntax error", str(ctx.exception))
 
 
 if __name__ == "__main__":
