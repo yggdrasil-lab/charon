@@ -2,6 +2,7 @@ FROM alpine:3.20
 
 RUN apk add --no-cache \
     postgresql16-client \
+    mariadb-client \
     sqlite \
     tzdata \
     python3 && \

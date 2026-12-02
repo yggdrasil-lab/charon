@@ -169,6 +169,9 @@ services:
       - NODE_HOSTNAME=muspelheim
       - TZ=Pacific/Auckland
       - BACKUP_KEEP_DAYS=30
+    secrets:
+      - source: charon_romm_db_password
+        target: charon_romm_db_password
     volumes:
       - /mnt/storage/backups:/backups
       - /opt/cerberus/vaultwarden:/data/vaultwarden
@@ -234,3 +237,6 @@ secrets:
   charon_authentik_postgres_password:
     external: true
     name: ${CHARON_AUTHENTIK_POSTGRES_PASSWORD_NAME}
+  charon_romm_db_password:
+    external: true
+    name: ${CHARON_ROMM_DB_PASSWORD_NAME}
