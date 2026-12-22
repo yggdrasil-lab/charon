@@ -6,7 +6,8 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import stat
 import subprocess
 import sys
@@ -539,6 +540,112 @@ class GitBackupEngineTests(unittest.TestCase):
                     self.assertEqual(git_backup_main(), 0)
                 self.assertIn("completed successfully", stdout_buf.getvalue())
                 self.assertTrue(heartbeat.is_file())
+
+
+def _parse_compose_service_volumes(compose_text: str) -> dict[str, list[tuple[str, str]]]:
+    """Parse service volume mount pairs from docker-compose.yml using stdlib only."""
+    volumes: dict[str, list[tuple[str, str]]] = {}
+    in_services = False
+    current_service: str | None = None
+    in_volumes = False
+    for line in compose_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            in_services = stripped == "services:"
+            current_service = None
+            in_volumes = False
+            continue
+        if not in_services:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            current_service = stripped[:-1]
+            volumes[current_service] = []
+            in_volumes = False
+            continue
+        if indent == 4:
+            in_volumes = stripped == "volumes:"
+            continue
+        if indent == 6 and in_volumes and current_service and stripped.startswith("- "):
+            spec = stripped[2:].strip().strip("\"'")
+            parts = spec.split(":")
+            if len(parts) >= 2:
+                volumes[current_service].append((parts[0], parts[1]))
+    return volumes
+
+
+def _extract_pythonpath_entries(dockerfile_text: str) -> list[str]:
+    """Return all colon-split PYTHONPATH entries declared in a Dockerfile."""
+    entries: list[str] = []
+    for raw in re.findall(r"\bPYTHONPATH=([^\s\\]+)", dockerfile_text):
+        entries.extend(part for part in raw.split(":") if part)
+    return entries
+
+
+def _paths_collide(runtime_path: str, volume_target: str) -> bool:
+    """Return True if runtime_path equals or sits inside volume_target."""
+    runtime = PurePosixPath(runtime_path)
+    target = PurePosixPath(volume_target)
+    return runtime == target or target in runtime.parents
+
+
+class TestCharonDeploymentInvariants(unittest.TestCase):
+    """Regression tests preventing volume shadowing and false-green heartbeats."""
+
+    DOCKERFILES = (
+        "git-backup/Dockerfile",
+        "dumper/Dockerfile",
+        "rclone/Dockerfile",
+    )
+
+    def _assert_entry_safe(self, rel_path: str, entry: str, all_targets: list[str]) -> None:
+        opt_root = PurePosixPath("/opt")
+        posix_entry = PurePosixPath(entry)
+        self.assertNotEqual(posix_entry, opt_root, f"{rel_path} uses /opt")
+        self.assertNotIn(opt_root, posix_entry.parents, f"{rel_path} under /opt: {entry}")
+        for target in all_targets:
+            self.assertFalse(
+                _paths_collide(entry, target),
+                f"{rel_path} PYTHONPATH {entry} collides with volume target {target}",
+            )
+
+    def test_dockerfiles_pythonpath_outside_opt_and_volume_targets(self) -> None:
+        compose_text = (_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        service_volumes = _parse_compose_service_volumes(compose_text)
+        all_targets = [target for pairs in service_volumes.values() for _, target in pairs]
+        self.assertTrue(all_targets, "Expected volume targets in docker-compose.yml")
+
+        for rel_path in self.DOCKERFILES:
+            text = (_REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            entries = _extract_pythonpath_entries(text)
+            self.assertTrue(entries, f"Missing PYTHONPATH in {rel_path}")
+            for entry in entries:
+                self._assert_entry_safe(rel_path, entry, all_targets)
+
+    def test_git_backup_compose_mounts_explicit_targets(self) -> None:
+        compose_text = (_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        service_volumes = _parse_compose_service_volumes(compose_text)
+        mounts = service_volumes.get("git-backup", [])
+        self.assertNotIn(("/opt", "/opt"), mounts)
+        self.assertIn(("/opt/atlas/vault", "/opt/atlas/vault"), mounts)
+        self.assertIn(("/opt/odin", "/opt/odin"), mounts)
+
+    def test_git_backup_entrypoint_preflight_and_no_pre_run_heartbeat(self) -> None:
+        entrypoint = (_REPO_ROOT / "git-backup/entrypoint.sh").read_text(encoding="utf-8")
+        self.assertNotIn("touch /tmp/charon_git_heartbeat", entrypoint)
+        preflight_lines = [
+            line.strip()
+            for line in entrypoint.splitlines()
+            if "import charon_runtime.git_backup" in line and not line.strip().startswith("#")
+        ]
+        self.assertTrue(preflight_lines, "Missing fail-loud import charon_runtime.git_backup preflight")
+        for line in preflight_lines:
+            self.assertNotIn("||", line, f"Preflight must fail loudly: {line}")
+        preflight_pos = entrypoint.index(preflight_lines[0])
+        backup_pos = entrypoint.index("/usr/local/bin/git-backup.sh")
+        self.assertLess(preflight_pos, backup_pos, "Preflight must run before initial backup")
 
 
 if __name__ == "__main__":

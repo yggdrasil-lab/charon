@@ -206,7 +206,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 30s
+      start_period: 120s
     environment:
       - TZ=Pacific/Auckland
       - GIT_REPO_URL=${GIT_REPO_URL}
@@ -219,7 +219,8 @@ services:
       - source: charon_ssh_key
         target: charon_ssh_key
     volumes:
-      - /opt:/opt
+      - /opt/atlas/vault:/opt/atlas/vault
+      - /opt/odin:/opt/odin
     networks:
       - aether-net
 

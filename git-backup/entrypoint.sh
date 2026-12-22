@@ -21,8 +21,10 @@ chmod 600 "${SSH_DIR}/known_hosts" 2>/dev/null || true
 chown -R 1000:1000 "${SSH_DIR}"
 
 touch /tmp/.git_ready
-touch /tmp/charon_git_heartbeat
-chown 1000:1000 /tmp/.git_ready /tmp/charon_git_heartbeat
+chown 1000:1000 /tmp/.git_ready
+
+# Fail-loud preflight: verify charon_runtime is importable as charon user
+su-exec charon python3 -c "import charon_runtime.git_backup"
 
 # Run initial backup on container startup as user 1000
 echo "[$(date)] Running initial startup git backup..."
