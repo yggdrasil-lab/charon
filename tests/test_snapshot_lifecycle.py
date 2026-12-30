@@ -199,6 +199,7 @@ class SnapshotTargetAndPasswordTests(unittest.TestCase):
             Path("/run/secrets/charon_romm_db_password"),
         )
         self.assertNotIn("immich", all_names)
+        self.assertNotIn("odin/mnemosyne", all_names)
 
     def test_mariadb_target_parsing_defaults_and_explicit_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

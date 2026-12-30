@@ -84,12 +84,6 @@
     "source": "/data/lldap/users.db"
   },
   {
-    "name": "odin/mnemosyne",
-    "type": "sqlite",
-    "node": "gaia",
-    "source": "/data/mnemosyne/mnemosyne.db"
-  },
-  {
     "name": "vaultwarden",
     "type": "sqlite",
     "node": "muspelheim",
