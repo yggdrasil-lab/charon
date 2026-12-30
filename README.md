@@ -1,6 +1,6 @@
 # Charon
 
-The Ferryman — storage, sync, and persistence for the Yggdrasil ecosystem. Three services ferry data between Gaia's vault and the cloud.
+The Ferryman: storage, sync, and persistence for the Yggdrasil ecosystem. Three services ferry data between Gaia's vault and the cloud.
 
 ```mermaid
 graph TD
@@ -17,14 +17,14 @@ graph TD
 | Service | Role | Schedule |
 |---------|------|----------|
 | charon-sync | Bi-directional vault sync with Google Drive via rclone bisync | Every 5min |
-| charon-dumper | Centralized nightly dump of cluster databases (Eir, Kratos, Mnemosyne) | 2am NZT |
+| charon-dumper | Centralized nightly dump of cluster databases (Eir, Kratos, Authentik, Iris, Plutus, Odysseus, Chronos, RomM) | 2am NZT |
 | charon-archive | Nightly backup of infrastructure dumps to Google Drive | 3am NZT |
 | git-backup | Hourly git commits of vault to private GitHub repo | Hourly |
 
 ## Networks
 
-- `aether-net` — external overlay for Google Drive API access
-- `internal` — stack-internal overlay
+- `aether-net`: external overlay for Google Drive API access
+- `internal`: stack-internal overlay
 
 ## Failure Notifications & Monitoring
 

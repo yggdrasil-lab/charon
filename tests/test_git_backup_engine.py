@@ -632,6 +632,20 @@ class TestCharonDeploymentInvariants(unittest.TestCase):
         self.assertIn(("/opt/atlas/vault", "/opt/atlas/vault"), mounts)
         self.assertIn(("/opt/odin", "/opt/odin"), mounts)
 
+    def test_dumper_compose_excludes_retired_odin_mounts(self) -> None:
+        compose_text = (_REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        service_volumes = _parse_compose_service_volumes(compose_text)
+        gaia_sources = {src for src, _ in service_volumes.get("charon-dumper-gaia", [])}
+        self.assertNotIn("/opt/odin/mnemosyne/data", gaia_sources)
+        self.assertNotIn("/opt/odin/hermes", gaia_sources)
+
+    def test_git_backup_production_targets_exclude_hermes_labels(self) -> None:
+        targets_raw = (_REPO_ROOT / "git-backup/targets.json").read_text(encoding="utf-8")
+        entries = json.loads(targets_raw)
+        odin_entry = next(entry for entry in entries if entry["name"] == "odin")
+        self.assertEqual(odin_entry["description"], "Odin Ops and Archive")
+        self.assertEqual(odin_entry["commit_prefix"], "Daily Odin Backup: ")
+
     def test_git_backup_entrypoint_preflight_and_no_pre_run_heartbeat(self) -> None:
         entrypoint = (_REPO_ROOT / "git-backup/entrypoint.sh").read_text(encoding="utf-8")
         self.assertNotIn("touch /tmp/charon_git_heartbeat", entrypoint)

@@ -11,11 +11,11 @@
   },
   {
     "name": "odin",
-    "description": "Hermes Agent and Skills",
+    "description": "Odin Ops and Archive",
     "path": "/opt/odin",
     "repo_url_env": "ODIN_GIT_REPO_URL",
     "branch": "main",
-    "commit_prefix": "Daily Hermes Backup: ",
+    "commit_prefix": "Daily Odin Backup: ",
     "resolve_submodules": false,
     "clean_ignored": true
   }
